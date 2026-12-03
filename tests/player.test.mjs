@@ -7,9 +7,16 @@ const data = JSON.parse(await readFile(new URL('../data/episodes.json', import.m
 const catalog = JSON.parse(await readFile(new URL('../data/netflix-catalog.json', import.meta.url)));
 const scripts = await Promise.all(['core.js','adapters.js','media.js','content.js'].map(name => readFile(new URL(`../extension/${name}`, import.meta.url), 'utf8')));
 const netflix = (episode = 7) => `<div class="video-title"><h4>Naruto Shippuden</h4><span>T12:E${episode}</span></div><button id="next" data-uia="control-next">Siguiente</button><button id="intro" data-uia="player-skip-intro">Saltar intro</button>`;
-const crunchyroll = episode => `<div class="erc-current-media-info"><a data-t="show-title-link" href="/es/series/GYQ4MW246/naruto-shippuden"><h4>Naruto Shippuden</h4></a><h1 class="title">E${episode} - Ejemplo</h1></div><button id="next" data-testid="next-episode-button">Next Episode</button><div data-t="next-episode"><a class="title" aria-label="" href="/es/watch/VALID2/episode">Siguiente Episodio</a><a aria-label="Reproducir Episodio ${episode + 1} - Ejemplo"></a></div>`;
-async function runtime(html, url, settings = {}) {
+const crunchyroll = episode => `<div class="erc-current-media-info"><a data-t="show-title-link" href="/es/series/GYQ4MW246/naruto-shippuden"><h4>Naruto Shippuden</h4></a><h1 class="title">E${episode} - Ejemplo</h1></div><button id="next" data-testid="next-episode-button">Next Episode</button><div data-t="next-episode"><a class="title" aria-label="" href="/es/watch/VALID2/episode">Siguiente Episodio</a><a href="/es/watch/VALID2/episode" aria-label="Reproducir Episodio ${episode + 1} - Ejemplo"></a></div>`;
+const crunchyroll303 = 'https://www.crunchyroll.com/es/watch/GRZXQ4VDY/ghosts-from-the-past';
+const crunchyrollMetadata = (url = crunchyroll303) => `<script type="application/ld+json">${JSON.stringify({
+  '@type': 'TVEpisode', url, name: 'Part 15 | E303 - Fantasmas del pasado', episodeNumber: 8,
+  partOfSeason: { seasonNumber: 15 },
+  partOfSeries: { '@id': 'https://www.crunchyroll.com/es/series/GYQ4MW246/naruto-shippuden', name: 'Naruto Shippuden' }
+})}</script>`;
+async function runtime(html, url, settings = {}, topState) {
   const dom = new JSDOM(html, { url, runScripts:'outside-only' });
+  if (topState) dom.reconfigure({ windowTop: {} });
   const w = dom.window;
   let now = 0;
   let timer;
@@ -25,7 +32,7 @@ async function runtime(html, url, settings = {}) {
   w.getComputedStyle = node => { const css = style(node); return {display:css.display,visibility:css.visibility,opacity:css.opacity || '1',pointerEvents:css.pointerEvents}; };
   const store = { watchProfile:'full-filler', ...settings };
   w.chrome = {
-    runtime: { onMessage:{ addListener:fn => { listener = fn; } }, sendMessage:async () => null },
+    runtime: { onMessage:{ addListener:fn => { listener = fn; } }, sendMessage:async message => message.type === 'top-state' ? topState?.() : null },
     storage: { local:{ get:async defaults => ({...defaults,...store}), set:async values => { const changes = {}; for (const [key,value] of Object.entries(values)) { changes[key] = {newValue:value}; store[key] = value; } changed(changes,'local'); } }, onChanged:{ addListener:fn => { changed = fn; } } }
   };
   w.NarutoData = data;
@@ -36,7 +43,7 @@ async function runtime(html, url, settings = {}) {
   w.document.addEventListener('click', event => { const id = event.target.id || event.target.className; clicks[id] = (clicks[id] || 0) + 1; event.preventDefault(); });
   return {
     dom,w,clicks,store,
-    async tick(time) { now = time; await timer(); },
+    async tick(time) { now = time; timer(); await new Promise(resolve => setImmediate(resolve)); },
     message(message) { return new Promise(resolve => listener(message,{},resolve)); }
   };
 }
@@ -102,6 +109,16 @@ test('Netflix intro is clicked once and respects disabled setting', async () => 
     finally { r.w.close(); }
   }
 });
+test('Netflix advances only when its seamless next button appears', async () => {
+  const r = await runtime(netflix(302), 'https://www.netflix.com/watch/1', {skipIntro:false,skipFiller:false});
+  try {
+    await r.tick(2000);
+    assert.deepEqual(r.clicks, {});
+    r.w.document.body.insertAdjacentHTML('beforeend', '<button id="end" data-uia="next-episode-seamless-button">Siguiente</button>');
+    await r.tick(4000); await r.tick(6000);
+    assert.deepEqual(r.clicks, {end:1});
+  } finally { r.w.close(); }
+});
 test('Crunchyroll persistent next button does not skip a canon episode mid-stream', async () => {
   const r = await runtime(crunchyroll(302),'https://www.crunchyroll.com/es/watch/VALID1/episode');
   try {
@@ -113,6 +130,59 @@ test('Crunchyroll persistent next button does not skip a canon episode mid-strea
     r.w.document.getElementById('credits').hidden = false;
     await r.tick(6000); await r.tick(8000);
     assert.equal(r.clicks.next,1);
+  } finally { r.w.close(); }
+});
+test('Crunchyroll skips filler using the displayed episode in URL-matched structured data', async () => {
+  const html = crunchyrollMetadata() + '<section data-t="next-episode"><a id="episode304" href="/es/watch/G6Q4M97PR/the-underworld-transfer-jutsu">E304 - El Jutsu de Transferencia al Inframundo</a></section>';
+  const r = await runtime(html, crunchyroll303);
+  try {
+    const state = await r.message({type:'status'});
+    assert.equal(state.episode, 303);
+    await r.tick(2000);
+    assert.equal(r.clicks.episode304, 1);
+  } finally { r.w.close(); }
+});
+test('Crunchyroll ignores structured metadata left behind after navigation', async () => {
+  const r = await runtime(crunchyrollMetadata(), 'https://www.crunchyroll.com/es/watch/OTHER/episode');
+  try {
+    assert.equal((await r.message({type:'status'})).series, undefined);
+    await r.tick(2000);
+    assert.deepEqual(r.clicks, {});
+  } finally { r.w.close(); }
+});
+test('Crunchyroll preserves an existing episode mapping when structured data also names the season', async () => {
+  const watch = 'https://www.crunchyroll.com/es/watch/VALID1/episode';
+  const metadata = crunchyrollMetadata(watch).replace('Part 15 | E303', 'Season 1 | E196').replace('Naruto Shippuden', 'One Piece').replace('GYQ4MW246', 'OTHERID');
+  const html = crunchyroll(196).replace('Naruto Shippuden', 'One Piece').replace('GYQ4MW246', 'OTHERID');
+  const r = await runtime(metadata + html, watch, {watchProfile:'user-list',mappings:{'crunchyroll:one-piece:unlabelled':0}});
+  try {
+    assert.equal((await r.message({type:'status'})).episode, 196);
+    await r.tick(2000);
+    assert.equal(r.clicks.title, 1);
+  } finally { r.w.close(); }
+});
+test('Crunchyroll intro and recap work with localized text inside the player iframe', async () => {
+  const top = await runtime(crunchyroll(302), 'https://www.crunchyroll.com/es/watch/VALID1/episode');
+  const r = await runtime('<button id="intro"><span>Omitir introducción</span></button><button id="recap" title="Saltar resumen"></button>',
+    'https://static.crunchyroll.com/player.html', {}, () => top.message({type:'status'}));
+  try {
+    await r.tick(0); await r.tick(2000); await r.tick(4000); await r.tick(6000);
+    assert.deepEqual(r.clicks, {intro:1, recap:1});
+  } finally { r.w.close(); top.w.close(); }
+});
+test('Crunchyroll can advance during visible credits with the player controls auto-hidden', async () => {
+  const html = crunchyroll(302).replace('<button id="next" data-testid="next-episode-button">Next Episode</button>',
+    '<div data-testid="bottom-controls-autohide" style="opacity:0;pointer-events:none"><button id="next" data-testid="next-episode-button" disabled>Next Episode</button></div>');
+  const r = await runtime(html, 'https://www.crunchyroll.com/es/watch/VALID1/episode');
+  try {
+    await r.tick(2000);
+    assert.equal(r.clicks.next, undefined);
+    r.w.document.body.insertAdjacentHTML('beforeend', '<button>Omitir créditos</button>');
+    await r.tick(4000);
+    assert.equal(r.clicks.next, undefined);
+    r.w.document.getElementById('next').disabled = false;
+    await r.tick(6000); await r.tick(8000);
+    assert.equal(r.clicks.next, 1);
   } finally { r.w.close(); }
 });
 test('Crunchyroll full filler uses a validated next-episode link and preserves mixed 296', async () => {
@@ -129,6 +199,15 @@ test('Crunchyroll rejects stale next links and preserves user exceptions', async
     try { await r.tick(2000); assert.equal(r.clicks.title,undefined); }
     finally { r.w.close(); }
   }
+});
+test('Crunchyroll follows the numbered card when a separate heading points to a different episode', async () => {
+  const html = crunchyroll(303).replace('class="title" aria-label="" href="/es/watch/VALID2/episode"', 'class="title" aria-label="" href="/es/watch/STALE/episode"')
+    .replace('href="/es/watch/VALID2/episode" aria-label="Reproducir', 'id="card" href="/es/watch/VALID2/episode" aria-label="Reproducir');
+  const r = await runtime(html, 'https://www.crunchyroll.com/es/watch/VALID1/episode');
+  try {
+    await r.tick(2000);
+    assert.deepEqual(r.clicks, {card:1});
+  } finally { r.w.close(); }
 });
 test('other shows and hidden buttons receive no automatic clicks', async () => {
   const r = await runtime(netflix().replace('Naruto Shippuden','Boruto: Naruto Next Generations'),'https://www.netflix.com/watch/1',{skipFiller:true});
@@ -203,7 +282,7 @@ test('One Piece automatically walks the whole G-8 arc and stops at 207',async()=
     for (let ep=196;ep<=207;ep++) {
       r.dom.reconfigure({url:`https://www.crunchyroll.com/es/watch/ARC${ep}/episode`});
       r.w.document.querySelector('h1.title').textContent=`E${ep} - Ejemplo`;
-      r.w.document.querySelector('[data-t="next-episode"]').innerHTML=`<a class="title" href="/es/watch/ARC${ep+1}/episode">Siguiente Episodio</a><a aria-label="Reproducir Episodio ${ep+1} - Ejemplo"></a>`;
+      r.w.document.querySelector('[data-t="next-episode"]').innerHTML=`<a class="title" href="/es/watch/ARC${ep+1}/episode">Siguiente Episodio</a><a href="/es/watch/ARC${ep+1}/episode" aria-label="Reproducir Episodio ${ep+1} - Ejemplo"></a>`;
       await r.tick(time);await r.tick(time+2000);time+=4000;
       const state=await r.message({type:'status'});
       assert.equal(state.episode,ep);

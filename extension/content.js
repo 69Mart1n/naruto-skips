@@ -31,16 +31,16 @@
     const profileName = D.profiles[watchProfile]?.name ?? 'Guía desconocida';
     return { ...raw, platform, episode, key, type, target, omit, watchProfile, reason: !raw.position ? 'No se pudo leer el número. Mostrá los controles.' : !episode ? raw.mappingScope ? 'Confirmá que estás viendo el anime de One Piece y su capítulo absoluto. La versión live action no es compatible.' : 'Confirmá el capítulo absoluto para esta temporada en el panel.' : !type ? 'Este capítulo todavía no está cubierto por la guía.' : omit ? target ? `${profileName}: se omite este capítulo. Retomar en ${target}.` : `${profileName}: relleno al final de la serie. No hay otro capítulo cubierto para saltar.` : `${profileName}: este capítulo se conserva.` };
   }
-  function clickOnce(el) {
-    if (!A.isVisible(el) || clicked.has(el)) return false;
+  function clickOnce(el, canClick = A.isVisible) {
+    if (!canClick(el) || clicked.has(el)) return false;
     clicked.add(el);
     el.click();
     return true;
   }
-  function startNavigation(el, state) {
+  function startNavigation(el, state, canClick) {
     if (!el || pending || blockedKey === state.key) return false;
     pending = { key: state.key, route: state.route, series: state.series, episode: state.episode, position: state.position, at: Date.now() };
-    if (!clickOnce(el)) { pending = null; return false; }
+    if (!clickOnce(el, canClick)) { pending = null; return false; }
     return true;
   }
   async function scan() {
@@ -79,7 +79,7 @@
       }
       if (settings.skipRecap && recapKey !== state.key && clickOnce(adapter.recap?.())) { recapKey = state.key; return; }
       // Persistent next controls are used only for confirmed filler, never normal playback.
-      if (settings.nextEpisode && state.episode !== D.series[state.series]?.totalEpisodes) startNavigation(adapter.endNext(), state);
+      if (settings.nextEpisode && state.episode !== D.series[state.series]?.totalEpisodes) startNavigation(adapter.endNext(), state, adapter.canClickEndNext);
     } catch (error) {
       if (isTop) status.reason = 'No se pudo leer el reproductor. Recargá la página.';
       console.debug('[Anime Skips]', error.message);
@@ -126,7 +126,9 @@
   chrome.storage.local.get(defaults).then(stored => {
     settings = stored;
     const observer = new MutationObserver(schedule);
-    observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['aria-hidden', 'hidden', 'disabled', 'class'] });
+    const attributeFilter = ['aria-hidden', 'hidden', 'disabled', 'class'];
+    if (platform === 'crunchyroll') attributeFilter.push('aria-label', 'aria-labelledby', 'aria-disabled', 'data-testid', 'title');
+    observer.observe(document.documentElement, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter });
     setInterval(() => void scan(), 1000);
     void scan();
   });
